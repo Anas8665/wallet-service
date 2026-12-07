@@ -105,7 +105,3 @@ sqlite3 -readonly -header -column wallet.sqlite3 \
 ```
 
 Look for the two account IDs from the walkthrough and one saved row for the transfer key.
-
-## One thing I would change
-
-Define a key retention period and prune older records. The API would document how long clients can safely retry a request, and the database could reclaim storage once that window closes.
