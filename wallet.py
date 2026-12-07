@@ -1,3 +1,5 @@
+"""HTTP wallet API for integer paise balances stored in SQLite."""
+
 import json
 import os
 import re
@@ -12,12 +14,14 @@ ACCOUNT_ROUTE = re.compile(r"/accounts/([0-9a-f]{32})/(balance|deposits)")
 
 
 class RequestError(Exception):
+    """Carry an HTTP status and a stable error code for the JSON response."""
     def __init__(self, status, code):
         self.status = status
         self.code = code
 
 
 def amount_from(body):
+    """Return a positive integer amount in paise within SQLite's integer range."""
     amount = body.get("amount_paise")
     if type(amount) is not int or not 0 < amount <= MAX_BALANCE:
         raise RequestError(400, "invalid_amount")
@@ -25,6 +29,7 @@ def amount_from(body):
 
 
 def balance(db, account_id):
+    """Return the account's current balance or raise a 404 for an unknown account."""
     row = db.execute(
         "SELECT balance FROM accounts WHERE id = ?", (account_id,)
     ).fetchone()
@@ -34,6 +39,7 @@ def balance(db, account_id):
 
 
 def credit(db, account_id, amount):
+    """Credit an account in the caller's transaction, rejecting overflow."""
     result = db.execute(
         "UPDATE accounts SET balance = balance + ? WHERE id = ? AND balance <= ?",
         (amount, account_id, MAX_BALANCE - amount),
@@ -44,6 +50,11 @@ def credit(db, account_id, amount):
 
 
 def transfer(db, body):
+    """Move paise between accounts in the caller's transaction.
+
+    The conditional debit prevents overdrafts. If the credit fails, the
+    caller must roll back the debit as part of the same transaction.
+    """
     amount = amount_from(body)
     source = body.get("from_account_id")
     destination = body.get("to_account_id")
@@ -67,13 +78,17 @@ def transfer(db, body):
 
 
 class WalletHandler(BaseHTTPRequestHandler):
+    """Serve the wallet's JSON API with one SQLite connection per request."""
     def do_GET(self):
+        """Dispatch a GET request through the wallet's JSON response handler."""
         self.handle_request()
 
     def do_POST(self):
+        """Dispatch a POST request through the wallet's JSON response handler."""
         self.handle_request()
 
     def read_json(self):
+        """Read a UTF-8 JSON object with a maximum body size of 4 KiB."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -91,6 +106,7 @@ class WalletHandler(BaseHTTPRequestHandler):
         return body
 
     def handle_request(self):
+        """Commit successful writes before replying and roll back failed requests."""
         try:
             with closing(sqlite3.connect(self.server.database)) as db, db:
                 status, payload = self.route(db)
@@ -110,6 +126,7 @@ class WalletHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def route(self, db):
+        """Return the HTTP status and response payload for a supported route."""
         if self.command == "POST" and self.path == "/accounts":
             account_id = uuid4().hex
             db.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
@@ -126,6 +143,11 @@ class WalletHandler(BaseHTTPRequestHandler):
         raise RequestError(404, "route_not_found")
 
     def move_money(self, db, account_id=None):
+        """Apply a deposit or transfer, or replay an earlier keyed success.
+
+        Store the response in the same transaction as the balance change.
+        A key already bound to another path or request body raises a 409.
+        """
         key = self.headers.get("Idempotency-Key")
         if key is not None and not re.fullmatch(r"[!-~]{1,128}", key):
             raise RequestError(400, "invalid_idempotency_key")
@@ -158,6 +180,7 @@ class WalletHandler(BaseHTTPRequestHandler):
 
 
 def create_server(database, host="127.0.0.1", port=8000):
+    """Initialize missing SQLite tables and return a bound HTTP server."""
     with closing(sqlite3.connect(database)) as db, db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS accounts (
