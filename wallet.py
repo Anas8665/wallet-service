@@ -6,10 +6,12 @@ import re
 import sqlite3
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from time import time
 from uuid import uuid4
 
 
 MAX_BALANCE = 2**63 - 1
+KEY_RETENTION_SECONDS = 24 * 60 * 60
 ACCOUNT_ROUTE = re.compile(r"/accounts/([0-9a-f]{32})/(balance|deposits)")
 
 
@@ -75,6 +77,11 @@ def transfer(db, body):
         raise RequestError(409, "insufficient_funds")
     credit(db, destination, amount)
     return {"from_account": balance(db, source), "to_account": balance(db, destination)}
+
+
+def prune_expired_keys(db, now):
+    """Delete retry records whose retention window has closed."""
+    db.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", (now,))
 
 
 class WalletHandler(BaseHTTPRequestHandler):
@@ -156,6 +163,7 @@ class WalletHandler(BaseHTTPRequestHandler):
             request_body = json.dumps(body, sort_keys=True, separators=(",", ":"))
             # Acquire the write lock before checking whether this key was used.
             db.execute("BEGIN IMMEDIATE")
+            prune_expired_keys(db, time())
             previous = db.execute(
                 "SELECT path, request_body, response FROM idempotency_keys WHERE key = ?",
                 (key,),
@@ -173,8 +181,9 @@ class WalletHandler(BaseHTTPRequestHandler):
 
         if key is not None:
             db.execute(
-                "INSERT INTO idempotency_keys VALUES (?, ?, ?, ?)",
-                (key, self.path, request_body, json.dumps(response)),
+                """INSERT INTO idempotency_keys (key, path, request_body, response, expires_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (key, self.path, request_body, json.dumps(response), time() + KEY_RETENTION_SECONDS),
             )
         return response
 
@@ -182,6 +191,7 @@ class WalletHandler(BaseHTTPRequestHandler):
 def create_server(database, host="127.0.0.1", port=8000):
     """Initialize missing SQLite tables and return a bound HTTP server."""
     with closing(sqlite3.connect(database)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("""
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -194,9 +204,17 @@ def create_server(database, host="127.0.0.1", port=8000):
                 key TEXT PRIMARY KEY NOT NULL,
                 path TEXT NOT NULL,
                 request_body TEXT NOT NULL,
-                response TEXT NOT NULL
+                response TEXT NOT NULL,
+                expires_at REAL NOT NULL
             )
         """)
+        now = time()
+        columns = {row[1] for row in db.execute("PRAGMA table_info(idempotency_keys)")}
+        if "expires_at" not in columns:
+            db.execute("ALTER TABLE idempotency_keys ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+            db.execute("UPDATE idempotency_keys SET expires_at = ?", (now + KEY_RETENTION_SECONDS,))
+        db.execute("CREATE INDEX IF NOT EXISTS idempotency_expiry ON idempotency_keys (expires_at)")
+        prune_expired_keys(db, now)
     server = ThreadingHTTPServer((host, port), WalletHandler)
     server.database = database
     return server

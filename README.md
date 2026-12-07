@@ -39,6 +39,10 @@ Send an optional `Idempotency-Key` header with deposits and transfers. Use a fre
 
 The service stores the successful response in SQLite in the same transaction as the balance change. A retry returns the original response, including the balances at the time of the original operation. Once a key has recorded a success, it is reserved across all deposit and transfer endpoints in that database. Using it with another path or body returns `409 idempotency_key_conflict`. Failed requests leave the key available for retry.
 
+The retry window lasts **24 hours from the original success**. Retries do not extend it. At expiry, using the same key can execute a new operation and move money again, so stop automatic retries before the window closes.
+
+The service prunes expired keys on startup and during successful keyed requests. SQLite can reuse the freed space for future writes, though the database file may stay the same size. Keys created before this change receive a full 24-hour window when the database is first opened by the upgraded service.
+
 ## Test
 
 Run `python3 -m unittest discover -s tests -v`. The tests cover successful and refused transfers, competing transfers, and deposit and transfer retries.

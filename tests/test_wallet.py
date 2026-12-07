@@ -5,11 +5,24 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest.mock import patch
 
-from wallet import create_server
+from wallet import KEY_RETENTION_SECONDS, create_server
 
 
 class WalletTests(unittest.TestCase):
+    def test_idempotency_key_expires_without_extending_on_retry(self):
+        with patch("wallet.time", return_value=1000) as clock:
+            original = self.transfer(100, key="expiring-key")
+            self.assertEqual(original[0], 200)
+            clock.return_value += KEY_RETENTION_SECONDS - 1
+            self.assertEqual(self.transfer(100, key="expiring-key"), original)
+            clock.return_value += 1
+            status, response = self.transfer(200, key="expiring-key")
+            self.assertEqual(status, 200)
+            self.assertEqual(response["from_account"]["balance_paise"], 700)
+            self.assert_balance(self.destination, 500)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
