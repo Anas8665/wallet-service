@@ -2,9 +2,17 @@
 
 A small HTTP API for account balances, deposits, and transfers. All amounts are integer paise.
 
-## Run
+## Install and run
 
-From the project directory, run `python3 -m wallet` with Python 3.11 or later. The API listens on `127.0.0.1:8000`. No dependencies need installing.
+You need Git and Python 3.11 or later. The manual walkthrough uses `curl`, and the database examples use the optional `sqlite3` command-line tool. The service uses Python's standard library, so there is no `pip install` step.
+
+```sh
+git clone https://github.com/Anas8665/wallet-service.git
+cd wallet-service
+python3 -m wallet
+```
+
+If you already have the repository, run `python3 -m wallet` from its root. Leave the server running in this terminal. It listens on `http://127.0.0.1:8000` by default. Press Ctrl+C to stop it.
 
 The default database is `wallet.sqlite3` in the working directory. Restart with the same database file to retain balances. Set `WALLET_DB` to use another file or `WALLET_PORT` to use another port.
 
@@ -34,6 +42,69 @@ The service stores the successful response in SQLite in the same transaction as 
 ## Test
 
 Run `python3 -m unittest discover -s tests -v`. The tests cover successful and refused transfers, competing transfers, and deposit and transfer retries.
+
+### Manual walkthrough
+
+In a second terminal, run these commands in order. Keep using that terminal so the account IDs stay available.
+
+1. Create two accounts and deposit 1,000 paise into the source account.
+
+   ```sh
+   BASE=http://127.0.0.1:8000
+   SOURCE=$(curl -fsS -X POST "$BASE/accounts" |
+     python3 -c 'import json, sys; print(json.load(sys.stdin)["account_id"])')
+   DEST=$(curl -fsS -X POST "$BASE/accounts" |
+     python3 -c 'import json, sys; print(json.load(sys.stdin)["account_id"])')
+   printf 'Source: %s\nDestination: %s\n' "$SOURCE" "$DEST"
+
+   curl -fsS -X POST "$BASE/accounts/$SOURCE/deposits" \
+     -H 'Content-Type: application/json' \
+     -d '{"amount_paise":1000}'
+   echo
+   ```
+
+   Both IDs should be 32 characters. The deposit response should show a balance of 1,000 paise.
+
+2. Run the same transfer twice. Both responses should show 600 paise in the source account and 400 paise in the destination account.
+
+   ```sh
+   for attempt in 1 2; do
+     curl -fsS -X POST "$BASE/transfers" \
+       -H 'Content-Type: application/json' \
+       -H "Idempotency-Key: manual-$SOURCE" \
+       -d "{\"from_account_id\":\"$SOURCE\",\"to_account_id\":\"$DEST\",\"amount_paise\":400}"
+     echo
+   done
+   ```
+
+3. Try to transfer 601 paise. Expect HTTP `409` with `{"error":"insufficient_funds"}`. The two balance reads should still show 600 and 400 paise.
+
+   ```sh
+   curl -sS -i -X POST "$BASE/transfers" \
+     -H 'Content-Type: application/json' \
+     -d "{\"from_account_id\":\"$SOURCE\",\"to_account_id\":\"$DEST\",\"amount_paise\":601}"
+   echo
+   curl -fsS "$BASE/accounts/$SOURCE/balance"
+   echo
+   curl -fsS "$BASE/accounts/$DEST/balance"
+   echo
+   ```
+
+4. To verify persistence, stop the server with Ctrl+C in the first terminal and run `python3 -m wallet` again from the same directory. Repeat the two balance reads in the second terminal and confirm the balances are still 600 and 400 paise.
+
+### Inspect SQLite directly
+
+Run these commands from the directory where you started the server. If you set `WALLET_DB`, use that file instead of `wallet.sqlite3`.
+
+```sh
+sqlite3 -readonly -header -column wallet.sqlite3 \
+  'SELECT id AS account_id, balance AS balance_paise FROM accounts;'
+
+sqlite3 -readonly -header -column wallet.sqlite3 \
+  'SELECT key, path FROM idempotency_keys;'
+```
+
+Look for the two account IDs from the walkthrough and one saved row for the transfer key.
 
 ## One thing I would change
 
