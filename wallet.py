@@ -1,0 +1,152 @@
+import json
+import os
+import re
+import sqlite3
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
+
+
+MAX_BALANCE = 2**63 - 1
+ACCOUNT_ROUTE = re.compile(r"/accounts/([0-9a-f]{32})/(balance|deposits)")
+
+
+class RequestError(Exception):
+    def __init__(self, status, code):
+        self.status = status
+        self.code = code
+
+
+def amount_from(body):
+    amount = body.get("amount_paise")
+    if type(amount) is not int or not 0 < amount <= MAX_BALANCE:
+        raise RequestError(400, "invalid_amount")
+    return amount
+
+
+def balance(db, account_id):
+    row = db.execute(
+        "SELECT balance FROM accounts WHERE id = ?", (account_id,)
+    ).fetchone()
+    if row is None:
+        raise RequestError(404, "account_not_found")
+    return {"account_id": account_id, "balance_paise": row[0]}
+
+
+def credit(db, account_id, amount):
+    result = db.execute(
+        "UPDATE accounts SET balance = balance + ? WHERE id = ? AND balance <= ?",
+        (amount, account_id, MAX_BALANCE - amount),
+    )
+    if not result.rowcount:
+        balance(db, account_id)
+        raise RequestError(409, "balance_limit_exceeded")
+
+
+def transfer(db, body):
+    amount = amount_from(body)
+    source = body.get("from_account_id")
+    destination = body.get("to_account_id")
+    if any(
+        not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value)
+        for value in (source, destination)
+    ):
+        raise RequestError(400, "invalid_account_id")
+    if source == destination:
+        raise RequestError(400, "same_account")
+
+    result = db.execute(
+        "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+        (amount, source, amount),
+    )
+    if not result.rowcount:
+        balance(db, source)
+        raise RequestError(409, "insufficient_funds")
+    credit(db, destination, amount)
+    return {"from_account": balance(db, source), "to_account": balance(db, destination)}
+
+
+class WalletHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise RequestError(400, "invalid_content_length") from None
+        if length > 4096:
+            raise RequestError(413, "request_too_large")
+        if length <= 0:
+            raise RequestError(400, "invalid_json")
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise RequestError(400, "invalid_json") from None
+        if not isinstance(body, dict):
+            raise RequestError(400, "invalid_json")
+        return body
+
+    def handle_request(self):
+        try:
+            with closing(sqlite3.connect(self.server.database)) as db, db:
+                status, payload = self.route(db)
+        except RequestError as error:
+            status, payload = error.status, {"error": error.code}
+        except sqlite3.Error as error:
+            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY:
+                status, payload = 503, {"error": "database_busy"}
+            else:
+                self.log_error("Database error: %s", error)
+                status, payload = 500, {"error": "database_error"}
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def route(self, db):
+        if self.command == "POST" and self.path == "/accounts":
+            account_id = uuid4().hex
+            db.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
+            return 201, balance(db, account_id)
+        if self.command == "POST" and self.path == "/transfers":
+            return 200, transfer(db, self.read_json())
+        match = ACCOUNT_ROUTE.fullmatch(self.path)
+        if match:
+            account_id, action = match.groups()
+            if self.command == "GET" and action == "balance":
+                return 200, balance(db, account_id)
+            if self.command == "POST" and action == "deposits":
+                credit(db, account_id, amount_from(self.read_json()))
+                return 200, balance(db, account_id)
+        raise RequestError(404, "route_not_found")
+
+
+def create_server(database, host="127.0.0.1", port=8000):
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY NOT NULL,
+                balance INTEGER NOT NULL DEFAULT 0
+                    CHECK (typeof(balance) = 'integer' AND balance >= 0)
+            )
+        """)
+    server = ThreadingHTTPServer((host, port), WalletHandler)
+    server.database = database
+    return server
+
+
+if __name__ == "__main__":
+    database = os.environ.get("WALLET_DB", "wallet.sqlite3")
+    port = int(os.environ.get("WALLET_PORT", "8000"))
+    with create_server(database, port=port) as server:
+        print(f"Wallet API listening on http://127.0.0.1:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
