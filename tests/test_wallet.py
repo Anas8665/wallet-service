@@ -22,11 +22,14 @@ class WalletTests(unittest.TestCase):
         self.source = self.create_account(1000)
         self.destination = self.create_account(200)
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, key=None):
         connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         try:
             data = None if body is None else json.dumps(body)
-            connection.request(method, path, data, {"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if key is not None:
+                headers["Idempotency-Key"] = key
+            connection.request(method, path, data, headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -43,12 +46,12 @@ class WalletTests(unittest.TestCase):
         self.assertEqual((status, deposited["balance_paise"]), (200, amount))
         return account_id
 
-    def transfer(self, amount):
+    def transfer(self, amount, key=None):
         return self.request("POST", "/transfers", {
             "from_account_id": self.source,
             "to_account_id": self.destination,
             "amount_paise": amount,
-        })
+        }, key=key)
 
     def assert_balance(self, account_id, amount):
         self.assertEqual(
@@ -83,5 +86,32 @@ class WalletTests(unittest.TestCase):
 
         self.assertEqual(sorted(status for status, _ in responses), [200, 409])
         self.assertIn((409, {"error": "insufficient_funds"}), responses)
+        self.assert_balance(self.source, 300)
+        self.assert_balance(self.destination, 900)
+
+    def test_deposit_retry_returns_original_balance(self):
+        path = f"/accounts/{self.source}/deposits"
+        body = {"amount_paise": 50}
+        first = self.request("POST", path, body, key="deposit-1")
+        self.assertEqual(first, (200, {"account_id": self.source, "balance_paise": 1050}))
+        self.assertEqual(self.request("POST", path, body)[0], 200)
+        self.assertEqual(self.request("POST", path, body, key="deposit-1"), first)
+        self.assert_balance(self.source, 1100)
+
+    def test_concurrent_transfer_retries_move_money_once(self):
+        ready = threading.Barrier(2, timeout=5)
+
+        def retry():
+            ready.wait()
+            return self.transfer(700, key="transfer-1")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(retry)
+            second = executor.submit(retry)
+            self.assertEqual(first.result()[0], 200)
+            self.assertEqual(first.result(), second.result())
+
+        conflict = self.transfer(100, key="transfer-1")
+        self.assertEqual(conflict, (409, {"error": "idempotency_key_conflict"}))
         self.assert_balance(self.source, 300)
         self.assert_balance(self.destination, 900)

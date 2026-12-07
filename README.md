@@ -25,10 +25,16 @@ Errors use `{"error":"code"}`. Invalid input and self-transfers return `400`, a 
 
 A transfer debits the source with a conditional SQL update inside a SQLite transaction, then credits the destination in the same transaction. SQLite serializes writers, and an error rolls back both changes.
 
+## Retry a deposit or transfer
+
+Send an optional `Idempotency-Key` header with deposits and transfers. Use a fresh UUID for each new operation and resend the same key with the same path and JSON body if the response is lost. Keys can contain 1–128 visible ASCII characters. JSON object field order and whitespace are ignored.
+
+The service stores the successful response in SQLite in the same transaction as the balance change. A retry returns the original response, including the balances at the time of the original operation. Once a key has recorded a success, it is reserved across all deposit and transfer endpoints in that database. Using it with another path or body returns `409 idempotency_key_conflict`. Failed requests leave the key available for retry.
+
 ## Test
 
-Run `python3 -m unittest discover -s tests -v`. The tests exercise a full-balance transfer, an insufficient-funds refusal, and two simultaneous transfers that compete for the same funds.
+Run `python3 -m unittest discover -s tests -v`. The tests cover successful and refused transfers, competing transfers, and deposit and transfer retries.
 
 ## One thing I would change
 
-Add idempotency keys to deposits and transfers. I would store the key, request parameters, and result in the same database transaction as the balance update so a retry after a lost response can return the original result without moving funds again.
+Define a key retention period and prune older records. The API would document how long clients can safely retry a request, and the database could reclaim storage once that window closes.

@@ -115,16 +115,46 @@ class WalletHandler(BaseHTTPRequestHandler):
             db.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
             return 201, balance(db, account_id)
         if self.command == "POST" and self.path == "/transfers":
-            return 200, transfer(db, self.read_json())
+            return 200, self.move_money(db)
         match = ACCOUNT_ROUTE.fullmatch(self.path)
         if match:
             account_id, action = match.groups()
             if self.command == "GET" and action == "balance":
                 return 200, balance(db, account_id)
             if self.command == "POST" and action == "deposits":
-                credit(db, account_id, amount_from(self.read_json()))
-                return 200, balance(db, account_id)
+                return 200, self.move_money(db, account_id)
         raise RequestError(404, "route_not_found")
+
+    def move_money(self, db, account_id=None):
+        key = self.headers.get("Idempotency-Key")
+        if key is not None and not re.fullmatch(r"[!-~]{1,128}", key):
+            raise RequestError(400, "invalid_idempotency_key")
+        body = self.read_json()
+        if key is not None:
+            request_body = json.dumps(body, sort_keys=True, separators=(",", ":"))
+            # Acquire the write lock before checking whether this key was used.
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT path, request_body, response FROM idempotency_keys WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if previous is not None:
+                if previous[:2] != (self.path, request_body):
+                    raise RequestError(409, "idempotency_key_conflict")
+                return json.loads(previous[2])
+
+        if account_id is None:
+            response = transfer(db, body)
+        else:
+            credit(db, account_id, amount_from(body))
+            response = balance(db, account_id)
+
+        if key is not None:
+            db.execute(
+                "INSERT INTO idempotency_keys VALUES (?, ?, ?, ?)",
+                (key, self.path, request_body, json.dumps(response)),
+            )
+        return response
 
 
 def create_server(database, host="127.0.0.1", port=8000):
@@ -134,6 +164,14 @@ def create_server(database, host="127.0.0.1", port=8000):
                 id TEXT PRIMARY KEY NOT NULL,
                 balance INTEGER NOT NULL DEFAULT 0
                     CHECK (typeof(balance) = 'integer' AND balance >= 0)
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT PRIMARY KEY NOT NULL,
+                path TEXT NOT NULL,
+                request_body TEXT NOT NULL,
+                response TEXT NOT NULL
             )
         """)
     server = ThreadingHTTPServer((host, port), WalletHandler)
